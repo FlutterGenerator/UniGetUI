@@ -556,20 +556,8 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
                 options,
                 operation
             );
-            if (
-                installOptions?.ElevationRequirement
-                is ElevationRequirement.ElevationRequired
-                    or ElevationRequirement.ElevatesSelf
-            )
-            {
-                Logger.Info(
-                    $"WinGet package {package.Id} requires elevation, forcing administrator rights..."
-                );
-                package.OverridenOptions.RunAsAdministrator = true;
-            }
-            else if (
-                installOptions?.ElevationRequirement is ElevationRequirement.ElevationProhibited
-            )
+            ElevationRequirement? requirement = installOptions?.ElevationRequirement;
+            if (requirement is ElevationRequirement.ElevationProhibited)
             {
                 if (CoreTools.IsAdministrator())
                     throw new OperationPreconditionException(
@@ -596,11 +584,21 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
                 package.OverridenOptions.RunAsAdministrator = false;
             }
             else if (
-                installOptions?.Scope is PackageInstallerScope.System /* or PackageInstallerScope.Unknown*/
+                PreElevatesInstaller(
+                    requirement,
+                    installOptions?.Scope,
+                    GetPreElevationTargetScope(
+                        GetEffectiveScope(package, options, operation),
+                        operation,
+                        () => NativePackageHandler.GetInstalledScope(package)
+                    )
+                )
             )
             {
                 Logger.Info(
-                    $"WinGet package {package.Id} is installed on a system-wide scope, forcing administrator rights..."
+                    requirement is ElevationRequirement.ElevationRequired or ElevationRequirement.ElevatesSelf
+                        ? $"WinGet package {package.Id} requires elevation, forcing administrator rights..."
+                        : $"WinGet package {package.Id} is installed on a system-wide scope, forcing administrator rights..."
                 );
                 package.OverridenOptions.RunAsAdministrator = true;
             }
@@ -613,6 +611,38 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
             Logger.Error("Recovered from fatal WinGet exception:");
             Logger.Error(ex);
         }
+    }
+
+    internal static bool PreElevatesInstaller(
+        ElevationRequirement? requirement,
+        PackageInstallerScope? installerScope,
+        string? targetScope
+    ) =>
+        requirement is ElevationRequirement.ElevationRequired
+        || (
+            requirement is not ElevationRequirement.ElevationProhibited
+            && targetScope is not PackageScope.User
+            && (
+                requirement is ElevationRequirement.ElevatesSelf
+                || installerScope is PackageInstallerScope.System /* or PackageInstallerScope.Unknown*/
+            )
+        );
+
+    internal static string? GetPreElevationTargetScope(
+        string? effectiveScope,
+        OperationType operation,
+        Func<string?> installedScope
+    )
+    {
+        if (effectiveScope is not null || operation is OperationType.Install)
+            return effectiveScope;
+
+        return installedScope()?.Trim().ToLowerInvariant() switch
+        {
+            "user" => PackageScope.User,
+            "system" or "machine" => PackageScope.Machine,
+            _ => null,
+        };
     }
 
     protected override OperationVeredict _getOperationResult(
@@ -645,6 +675,11 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
             return OperationVeredict.Canceled;
         }
 
+        if (ReportedWindowsInstallerBusy(processOutput, returnCode))
+        {
+            return OperationVeredict.AutoRetry;
+        }
+
         if (
             operation is OperationType.Uninstall
             && uintCode is 0x8A150017
@@ -657,6 +692,19 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
 
         if (ReportedInstallerHashMismatch(returnCode))
         {
+            return OperationVeredict.Failure;
+        }
+
+        if (ReportedUpdateNotSupported(returnCode))
+        {
+            if (operation is OperationType.Update)
+            {
+                Logger.Warn(
+                    $"WinGet refuses to update {package.Id}: its manifest says it must be updated another way; "
+                    + $"hiding the update to {package.NewVersionString} until a newer version is available"
+                );
+                SuppressPhantomUpgrade(package);
+            }
             return OperationVeredict.Failure;
         }
 
@@ -941,8 +989,94 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
             )
         );
 
+    internal static bool ReportedUpdateNotSupported(int returnCode) =>
+        (uint)returnCode is 0x8A150114;
+
+    public override bool UpdateWasRefusedByPublisher(IReadOnlyList<string> processOutput, int returnCode) =>
+        ReportedUpdateNotSupported(returnCode);
+
+    public override string? GetFailureExplanation(
+        IPackage package,
+        OperationType operation,
+        IReadOnlyList<string> processOutput,
+        int returnCode,
+        InstallOptions? options = null
+    )
+    {
+        if (ReportedElevatedPerUserOperation(returnCode))
+        {
+            var placeholders = new Dictionary<string, object?> { { "package", package.Name } };
+            if (ProcessIsElevated())
+                return CoreTools.Translate(
+                    "WinGet refuses to change {package} from an elevated process because it is a per-user package. Run UniGetUI as a regular user, then try again",
+                    placeholders
+                );
+
+            return options?.RunAsAdministrator is true
+                ? CoreTools.Translate(
+                    "WinGet refuses to change {package} with administrator rights because it is a per-user package. Turn off \"Run as admin\" in its installation options, then try again",
+                    placeholders
+                )
+                : CoreTools.Translate(
+                    "WinGet refuses to change {package} with administrator rights because it is a per-user package",
+                    placeholders
+                );
+        }
+
+        if (ReportedWindowsInstallerBusy(processOutput, returnCode))
+            return CoreTools.Translate(
+                "Another installation was still in progress, so {package} could not be changed. Wait for it to finish, then try again",
+                new Dictionary<string, object?> { { "package", package.Name } }
+            );
+
+        if (ReportedUninstallerNotFound(returnCode))
+        {
+            if (operation is OperationType.Update)
+                return CoreTools.Translate(
+                    "{package} could not be updated because WinGet had to uninstall the installed version first, and its uninstaller could not be found. That version may already have been removed, leaving an outdated entry in Apps & Features",
+                    new Dictionary<string, object?> { { "package", package.Name } }
+                );
+            if (operation is OperationType.Uninstall)
+                return CoreTools.Translate(
+                    "{package} could not be uninstalled because its uninstaller could not be found. It may already have been removed, leaving an outdated entry in Apps & Features",
+                    new Dictionary<string, object?> { { "package", package.Name } }
+                );
+        }
+
+        return operation is OperationType.Update && ReportedUpdateNotSupported(returnCode)
+            ? CoreTools.Translate(
+                "WinGet cannot update {package}. Its publisher requires updating it another way, for example from within the app itself",
+                new Dictionary<string, object?> { { "package", package.Name } }
+            )
+            : null;
+    }
+
+    internal static bool ReportedUninstallerNotFound(int returnCode) =>
+        (uint)returnCode is 0x800401F5;
+
     internal static bool ReportedApplicationCurrentlyRunning(int returnCode) =>
         (uint)returnCode is 0x8A150101 or 0x8A150103 or 0x8A150111;
+
+    private const int ErrorInstallAlreadyRunning = 1618;
+
+    internal static bool ReportedWindowsInstallerBusy(IReadOnlyList<string> processOutput, int returnCode) =>
+        (uint)returnCode is 0x8A150102
+        || returnCode is ErrorInstallAlreadyRunning
+        || ((uint)returnCode is 0x8A150030 && processOutput.Any(EndsWithInstallerExitCode1618));
+
+    private static bool EndsWithInstallerExitCode1618(string line)
+    {
+        ReadOnlySpan<char> trimmed = line.AsSpan().TrimEnd();
+        if (!trimmed.EndsWith("1618", StringComparison.Ordinal))
+            return false;
+        ReadOnlySpan<char> before = trimmed[..^4].TrimEnd();
+        return before.Length > 0 && before[^1] is ':' or '：';
+    }
+
+    internal static bool ReportedElevatedPerUserOperation(int returnCode) =>
+        (uint)returnCode is 0x8A15007D;
+
+    internal static Func<bool> ProcessIsElevated { get; set; } = CoreTools.IsAdministrator;
 
     internal bool ReportedUpdateNotApplicable(
         IReadOnlyList<string> processOutput,

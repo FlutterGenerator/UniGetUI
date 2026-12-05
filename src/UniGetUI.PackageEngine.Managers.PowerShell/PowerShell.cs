@@ -95,7 +95,7 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
                     FileName = Status.ExecutablePath,
                     Arguments =
                         Status.ExecutableCallArgs
-                        + " \"Get-InstalledModule | ForEach-Object { $_.Name + [char]9 + $_.Version + [char]9 + $_.Repository }\"",
+                        + " \"" + InstalledListingCommand + "\"",
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     RedirectStandardInput = true,
@@ -110,6 +110,7 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
                 p
             );
 
+            PrepareProcessEnvironment(p.StartInfo.Environment);
             p.Start();
             string? line;
             List<string> outputLines = [];
@@ -119,12 +120,29 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
                 outputLines.Add(line);
             }
 
-            logger.AddToStdErr(p.StandardError.ReadToEnd());
+            string error = p.StandardError.ReadToEnd();
+            logger.AddToStdErr(error);
             p.WaitForExit();
             logger.Close(p.ExitCode);
+            if (p.ExitCode != 0)
+            {
+                var failure = new InvalidOperationException(
+                    $"{Name} exited with code {p.ExitCode} while listing packages: {error.Trim()}"
+                );
+                Logger.Warn(failure.Message);
+                UniGetUI.PackageEngine.Interfaces.PackageListingScope.ReportIncomplete(failure);
+            }
 
             return ParseInstalledPackages(outputLines, this);
         }
+
+        // Resolve the command before clearing errors so handled PowerShellGet startup errors
+        // do not count as package listing failures.
+        internal const string InstalledListingCommand =
+            "$null = Get-Command Get-InstalledModule -ErrorAction Stop;"
+            + " $Error.Clear(); Get-InstalledModule | ForEach-Object { $_.Name + [char]9 + $_.Version + [char]9 + $_.Repository };"
+            + " if (@($Error | Where-Object { -not ($_.Exception -is [Management.Automation.ArgumentTransformationMetadataException]"
+            + " -and $_.InvocationInfo.Line -match '^\\s*\\$(Installed|Updated)Date\\s*=\\s*\\$null\\s*$') }).Count -gt 0) { exit 1 }";
 
         protected override bool UseSubstringSearch => true;
 
@@ -147,6 +165,9 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
             path = _path;
             callArguments = " -NoProfile -Command";
         }
+
+        public override void PrepareProcessEnvironment(IDictionary<string, string?> environment) =>
+            WindowsPowerShellModulePath.Apply(environment);
 
         protected override IReadOnlyList<string> _getOperationCallArgs(
             string executablePath,
@@ -183,6 +204,7 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
                     StandardOutputEncoding = Encoding.UTF8,
                 },
             };
+            PrepareProcessEnvironment(process.StartInfo.Environment);
             process.Start();
             version = process.StandardOutput.ReadToEnd().Trim();
         }

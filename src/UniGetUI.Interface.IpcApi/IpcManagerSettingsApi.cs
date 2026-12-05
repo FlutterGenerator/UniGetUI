@@ -45,9 +45,12 @@ public sealed class IpcManagerListingHealthInfo
     public string? LastFailureReason { get; set; }
     public bool LastFailureWasTimeout { get; set; }
     public int ConsecutiveFailures { get; set; }
+    public DateTime? FailureStreakStartUtc { get; set; }
     public int? LastPackageCount { get; set; }
     public DateTime? LastFastRepairUtc { get; set; }
     public string? LastFastRepairReason { get; set; }
+    public DateTime? LastIncompleteUtc { get; set; }
+    public string? LastIncompleteReason { get; set; }
     public IReadOnlyList<long> RecentDurationsMs { get; set; } = [];
 
     public static IpcManagerListingHealthInfo From(ManagerListingHealth listing) =>
@@ -58,9 +61,12 @@ public sealed class IpcManagerListingHealthInfo
             LastFailureReason = listing.LastFailureReason,
             LastFailureWasTimeout = listing.LastFailureWasTimeout,
             ConsecutiveFailures = listing.ConsecutiveFailures,
+            FailureStreakStartUtc = listing.FailureStreakStartUtc,
             LastPackageCount = listing.LastPackageCount,
             LastFastRepairUtc = listing.LastFastRepairUtc,
             LastFastRepairReason = listing.LastFastRepairReason,
+            LastIncompleteUtc = listing.LastIncompleteUtc,
+            LastIncompleteReason = listing.LastIncompleteReason,
             RecentDurationsMs = listing.RecentDurationsMs.ToArray(),
         };
 }
@@ -282,7 +288,10 @@ public static class IpcManagerSettingsApi
         return ToManagerInfo(manager);
     }
 
-    private static IpcManagerInfo ToManagerInfo(IPackageManager manager)
+    internal static IpcManagerInfo ToManagerInfo(IPackageManager manager) =>
+        ToManagerInfo(manager, includeHealth: true);
+
+    internal static IpcManagerInfo ToManagerInfo(IPackageManager manager, bool includeHealth)
     {
         return new IpcManagerInfo
         {
@@ -311,7 +320,7 @@ public static class IpcManagerSettingsApi
                 SupportsCustomSources = manager.Capabilities.SupportsCustomSources,
                 MustInstallSourcesAsAdmin = manager.Capabilities.Sources.MustBeInstalledAsAdmin,
             },
-            Health = IpcManagerHealthInfo.From(manager),
+            Health = includeHealth ? IpcManagerHealthInfo.From(manager) : new(),
         };
     }
 

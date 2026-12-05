@@ -97,13 +97,24 @@ namespace UniGetUI.PackageEngine.Operations
 
         internal void AdoptReinstallStepFailure()
         {
-            if (_uninstallBeforeReinstall?.FailedBecauseApplicationRunning is not true)
+            if (_uninstallBeforeReinstall is null)
                 return;
-            FailedBecauseApplicationRunning = true;
+            if (_uninstallBeforeReinstall.FailedBecauseApplicationRunning)
+                FailedBecauseApplicationRunning = true;
+            else if (_uninstallBeforeReinstall.FailedBecauseWindowsInstallerBusy)
+                FailedBecauseWindowsInstallerBusy = true;
+            else
+                return;
             Metadata.FailureMessage = _uninstallBeforeReinstall.Metadata.FailureMessage;
         }
         internal bool IsReinstallStep { get; init; }
         public bool FailedBecauseApplicationRunning { get; private set; }
+        public bool FailedBecauseUpdateNotSupported { get; private set; }
+        protected bool FailureChangedPackage { get; private set; }
+        internal bool FailedBecauseWindowsInstallerBusy { get; private set; }
+        internal bool WaitsForWindowsInstallerBeforeNextAttempt { get; private set; }
+        internal const int MaxWindowsInstallerBusyRetries = 3;
+        private int _windowsInstallerBusyRetries;
         public Task SuccessHandled { get; private set; } = Task.CompletedTask;
         private IReadOnlyList<string> _closeRunningAppProcessNames = [];
         private readonly List<string> _brokerKillBeforeOperationAdded = [];
@@ -318,6 +329,13 @@ namespace UniGetUI.PackageEngine.Operations
                 + Package.OverridenOptions.ToString();
         }
 
+        protected override void PrepareProcessEnvironment() =>
+            Package.Manager.PrepareProcessEnvironment(
+                process.StartInfo.Environment,
+                IsBackgroundOperation,
+                Package.Name
+            );
+
         protected sealed override void PrepareProcessStartInfo()
         {
             bool IsAdmin = CoreTools.IsAdministrator();
@@ -334,6 +352,7 @@ namespace UniGetUI.PackageEngine.Operations
                 IsAdmin = true;
                 if (
                     OperatingSystem.IsLinux()
+                    || OperatingSystem.IsMacOS()
                     || Settings.Get(Settings.K.DoCacheAdminRights)
                     || Settings.Get(Settings.K.DoCacheAdminRightsForBatches)
                 )
@@ -418,6 +437,9 @@ namespace UniGetUI.PackageEngine.Operations
                 }
             );
 
+            if (WaitsForWindowsInstallerBeforeNextAttempt && !await WaitForWindowsInstallerAsync())
+                return OperationVeredict.Canceled;
+
             if (IsReinstallStep && ShouldUseAgentBroker())
             {
                 Line(
@@ -474,6 +496,38 @@ namespace UniGetUI.PackageEngine.Operations
             return await PerformBrokerOperation();
         }
 
+        protected override void OnRunCompleted()
+        {
+            _windowsInstallerBusyRetries = 0;
+            WaitsForWindowsInstallerBeforeNextAttempt = false;
+            base.OnRunCompleted();
+        }
+
+        private async Task<bool> WaitForWindowsInstallerAsync()
+        {
+            WaitsForWindowsInstallerBeforeNextAttempt = false;
+#if WINDOWS
+            if (Package.Manager is WinGet winget)
+            {
+                Line(
+                    CoreTools.Translate("Another installation is in progress. Waiting for it to finish before trying again..."),
+                    LineType.ProgressIndicator
+                );
+                try
+                {
+                    await winget.WaitForWindowsInstallerAsync(CancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+            }
+#else
+            await Task.CompletedTask;
+#endif
+            return true;
+        }
+
         private async Task<OperationVeredict> PerformLocalOperation()
         {
             if (Package.Manager.OperationHelper is IManagedPackageOperationHelper managed)
@@ -492,6 +546,12 @@ namespace UniGetUI.PackageEngine.Operations
                     return OperationVeredict.Canceled;
                 }
             }
+
+            if (Package.Manager.IsReady() && Package.Manager.TryReloadMissingExecutable())
+            {
+                PrepareProcessStartInfo();
+            }
+
             return await base.PerformOperation();
         }
 
@@ -1225,6 +1285,33 @@ namespace UniGetUI.PackageEngine.Operations
             );
 
             FailedBecauseApplicationRunning = false;
+            FailedBecauseUpdateNotSupported = false;
+            FailureChangedPackage = false;
+            WaitsForWindowsInstallerBeforeNextAttempt = false;
+            FailedBecauseWindowsInstallerBusy = false;
+#if WINDOWS
+            if (Package.Manager is WinGet winget && winget.ReportedWindowsInstallerBusy(Output, ReturnCode))
+            {
+                if (veredict is OperationVeredict.AutoRetry && _windowsInstallerBusyRetries < MaxWindowsInstallerBusyRetries)
+                {
+                    _windowsInstallerBusyRetries++;
+                    WaitsForWindowsInstallerBeforeNextAttempt = true;
+                    Logger.Warn(
+                        $"Another Windows Installer operation was in progress during the {CommandRole} of {Package.Id}; "
+                        + $"retrying once it finishes (attempt {_windowsInstallerBusyRetries} of {MaxWindowsInstallerBusyRetries})"
+                    );
+                }
+                else if (veredict is OperationVeredict.AutoRetry)
+                {
+                    veredict = OperationVeredict.Failure;
+                }
+                FailedBecauseWindowsInstallerBusy = veredict is OperationVeredict.Failure;
+            }
+            else
+            {
+                _windowsInstallerBusyRetries = 0;
+            }
+#endif
             Metadata.FailureTitle = _genericFailureTitle;
             Metadata.FailureMessage = _genericFailureMessage;
             if (veredict is OperationVeredict.Failure)
@@ -1240,12 +1327,24 @@ namespace UniGetUI.PackageEngine.Operations
                     is { Length: > 0 } explanation
                 )
                     Metadata.FailureMessage = explanation;
+                FailureChangedPackage = Package.Manager.OperationHelper.FailedOperationChangedPackage(
+                    Package,
+                    CommandRole,
+                    Output,
+                    ReturnCode,
+                    Options
+                );
                 if (CommandRole is OperationType.Update)
+                {
                     ExplainNotApplicableUpdate(Output, ReturnCode);
+                    FailedBecauseUpdateNotSupported =
+                        Package.Manager.OperationHelper.UpdateWasRefusedByPublisher(Output, ReturnCode);
+                }
                 ExplainInstallerHashMismatch(ReturnCode);
                 ExplainApplicationCurrentlyRunning(Output, ReturnCode);
                 ExplainFileInUse(Output);
-                ExplainUninstalledByTheReinstall();
+                if (!FailureChangedPackage)
+                    ExplainUninstalledByTheReinstall();
             }
 
             return Task.FromResult(veredict);
@@ -1465,6 +1564,12 @@ namespace UniGetUI.PackageEngine.Operations
 #endif
         }
 
+        public static bool CanIgnoreUpdatesAfterFailure(PackageOperation operation) =>
+            operation.FailedBecauseUpdateNotSupported;
+
+        public static bool IsWorthRetryingInBulk(AbstractOperation operation) =>
+            operation is not PackageOperation { FailedBecauseUpdateNotSupported: true };
+
         private void ExplainInstallerHashMismatch(int returnCode)
         {
 #if WINDOWS
@@ -1550,25 +1655,57 @@ namespace UniGetUI.PackageEngine.Operations
                         .ToArray()
                 );
 
+                // Never adopt a copy installed in a different scope than the one this operation targets,
+                // resolved with the same precedence the manager helpers use
+                string? effectiveScope = Package.OverridenOptions.Scope ?? Options.InstallationScope;
+                string? targetScope = string.IsNullOrWhiteSpace(effectiveScope)
+                    ? null
+                    : effectiveScope.ToLowerInvariant();
+
+                // IsSamePackageAs keys on the display name, which can alias distinct canonical sources
+                if (Package.Manager.Capabilities.InstalledPackagesKeepTheirSource)
+                {
+                    installedMatches = installedMatches
+                        .Where(candidate => candidate.Source.Name == Package.Source.Name)
+                        .ToArray();
+                }
+                if (targetScope is not null && Package.Manager.Capabilities.ReportsReliableInstalledScope)
+                {
+                    installedMatches = installedMatches
+                        .Where(candidate =>
+                            candidate.NormalizedReportedScope is null
+                            || candidate.NormalizedReportedScope == targetScope)
+                        .ToArray();
+                }
+
                 if (installedMatches.Length > 0)
                 {
                     if (!string.IsNullOrWhiteSpace(fallbackVersion))
                     {
-                        var exactMatch = installedMatches.FirstOrDefault(candidate =>
-                            candidate.VersionString.Equals(
-                                fallbackVersion,
-                                StringComparison.OrdinalIgnoreCase
-                            )
-                        );
-                        if (exactMatch is not null)
+                        var exactMatches = installedMatches
+                            .Where(candidate =>
+                                candidate.VersionString.Equals(
+                                    fallbackVersion,
+                                    StringComparison.OrdinalIgnoreCase
+                                ))
+                            .ToArray();
+                        if (exactMatches.Length > 0)
                         {
-                            return exactMatch;
+                            return SpansSeveralScopes(exactMatches)
+                                ? CreateSyntheticInstalledPackage(fallbackVersion)
+                                : exactMatches[0];
                         }
 
                         if (preferFallbackVersionWhenMissing)
                         {
                             return CreateSyntheticInstalledPackage(fallbackVersion);
                         }
+                    }
+
+                    // Without a known target scope, copies in several scopes cannot be told apart
+                    if (SpansSeveralScopes(installedMatches))
+                    {
+                        return CreateSyntheticInstalledPackage(fallbackVersion);
                     }
 
                     return installedMatches
@@ -1586,6 +1723,9 @@ namespace UniGetUI.PackageEngine.Operations
 
             return CreateSyntheticInstalledPackage(fallbackVersion);
         }
+
+        private static bool SpansSeveralScopes(IEnumerable<IPackage> packages) =>
+            packages.Select(p => p.NormalizedReportedScope).Distinct().Count() > 1;
 
         private IPackage CreateSyntheticInstalledPackage(string version)
         {
@@ -1613,7 +1753,14 @@ namespace UniGetUI.PackageEngine.Operations
         {
             List<InnerOperation> l = new();
             if (preReq is not null)
-                l.Add(new(preReq, true));
+                l.Add(
+                    new(
+                        preReq,
+                        mustSucceed: true,
+                        skipOnceSucceeded: role is OperationType.Install
+                            && preReq is UninstallPackageOperation
+                    )
+                );
 
             // For brokered operations the kill/pre/post actions are owned by the broker:
             // they are carried in the broker request so that policy is evaluated before
@@ -1683,7 +1830,7 @@ namespace UniGetUI.PackageEngine.Operations
             bool uninstallIsScheduled = Role is OperationType.Update
                 ? _uninstallBeforeReinstall is { Status: not OperationStatus.Succeeded }
                     && !IsKnownToBeUninstalled(Package)
-                : _uninstallPrerequisite is not null;
+                : _uninstallPrerequisite is { Status: not OperationStatus.Succeeded };
             if (!uninstallIsScheduled || IsBrokerEligible(Package))
                 return null;
 
@@ -1911,10 +2058,26 @@ namespace UniGetUI.PackageEngine.Operations
         )
             : base(package, options, OperationType.Install, IgnoreParallelInstalls, req) { }
 
-        protected override Task HandleFailure()
+        protected override async Task HandleFailure()
         {
             Package.SetTag(PackageTag.Failed);
-            return Task.CompletedTask;
+            if (!FailureChangedPackage)
+                return;
+
+            try
+            {
+                bool explicitVersionRequested = !string.IsNullOrWhiteSpace(Options.Version);
+                var installedPackage = await ResolveInstalledPackageSnapshotAsync(
+                    explicitVersionRequested ? Options.Version : Package.VersionString,
+                    preferFallbackVersionWhenMissing: explicitVersionRequested
+                );
+                await InstalledPackagesLoader.Instance.AddForeign(installedPackage);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Could not list {Package.Id} as installed after its failed install");
+                Logger.Warn(ex);
+            }
         }
 
         protected override async Task HandleSuccess()
@@ -1994,10 +2157,41 @@ namespace UniGetUI.PackageEngine.Operations
 
         public bool KeepUpdatesPaused { get; init; }
 
-        protected override Task HandleFailure()
+        protected override async Task HandleFailure()
         {
             Package.SetTag(PackageTag.Failed);
-            return Task.CompletedTask;
+            if (!FailureChangedPackage)
+                return;
+
+            try
+            {
+                UpgradablePackagesLoader.Instance.Remove(Package);
+                InstalledPackagesLoader.Instance.Remove(Package);
+                var (targetVersion, explicitVersionRequested) = ResolveTargetVersion();
+                var installedPackage = await ResolveInstalledPackageSnapshotAsync(
+                    targetVersion,
+                    preferFallbackVersionWhenMissing: explicitVersionRequested
+                );
+                await InstalledPackagesLoader.Instance.AddForeign(installedPackage);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Could not list {Package.Id} at its new version after its failed update");
+                Logger.Warn(ex);
+            }
+        }
+
+        private (string TargetVersion, bool ExplicitVersionRequested) ResolveTargetVersion()
+        {
+            string? honoredVersion = string.IsNullOrWhiteSpace(Options.Version)
+                ? null
+                : UpdateVersionPin.HonoredUpdateVersion(Package, Options);
+            string targetVersion = honoredVersion is not null
+                ? honoredVersion
+                : string.IsNullOrWhiteSpace(Package.NewVersionString)
+                    ? Package.VersionString
+                    : Package.NewVersionString;
+            return (targetVersion, honoredVersion is not null);
         }
 
         protected override async Task HandleSuccess()
@@ -2011,15 +2205,7 @@ namespace UniGetUI.PackageEngine.Operations
             UpgradablePackagesLoader.Instance.Remove(Package);
             InstalledPackagesLoader.Instance.Remove(Package);
 
-            string? honoredVersion = string.IsNullOrWhiteSpace(Options.Version)
-                ? null
-                : UpdateVersionPin.HonoredUpdateVersion(Package, Options);
-            bool explicitVersionRequested = honoredVersion is not null;
-            string targetVersion = honoredVersion is not null
-                ? honoredVersion
-                : string.IsNullOrWhiteSpace(Package.NewVersionString)
-                    ? Package.VersionString
-                    : Package.NewVersionString;
+            var (targetVersion, explicitVersionRequested) = ResolveTargetVersion();
             IgnoredUpdatesDatabase.ForgetAvailableUpdate(Package, targetVersion);
 
             if (Settings.Get(Settings.K.AskToDeleteNewDesktopShortcuts))

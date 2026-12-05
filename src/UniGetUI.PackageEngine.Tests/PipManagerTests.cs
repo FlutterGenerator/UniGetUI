@@ -3,8 +3,12 @@ using UniGetUI.Core.SettingsEngine;
 using UniGetUI.Core.SettingsEngine.SecureSettings;
 using UniGetUI.Core.Tools;
 using UniGetUI.Core.Tools.Tests;
+using UniGetUI.PackageEngine.Classes.Manager.ManagerHelpers;
 using UniGetUI.PackageEngine.Enums;
+using UniGetUI.PackageEngine.Interfaces;
+using UniGetUI.PackageEngine.Managers.Generic.PyPI;
 using UniGetUI.PackageEngine.Managers.PipManager;
+using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.Serializable;
 using UniGetUI.PackageEngine.Structs;
 using UniGetUI.PackageEngine.Tests.Infrastructure.Assertions;
@@ -41,6 +45,7 @@ public sealed class PipManagerTests : IDisposable
         Settings.Set(Settings.K.EnableProxy, false);
         Settings.Set(Settings.K.EnableProxyAuth, false);
         Settings.SetValue(Settings.K.ProxyURL, "");
+        PyPIIndexClient.TEST_ResetState();
     }
 
     public void Dispose()
@@ -48,6 +53,9 @@ public sealed class PipManagerTests : IDisposable
         AllowCustomManagerPaths(false);
         SecureSettings.TEST_SecureSettingsRootOverride = null;
         Settings.ResetSettings();
+        PyPIIndexClient.TEST_CacheFilePathOverride = null;
+        PyPIIndexClient.TEST_IndexDownloadOverride = null;
+        PyPIIndexClient.TEST_ResetState();
         CoreData.TEST_DataDirectoryOverride = null;
         if (Directory.Exists(_testRoot))
         {
@@ -282,6 +290,136 @@ public sealed class PipManagerTests : IDisposable
         public override IReadOnlyList<string> FindCandidateExecutableFiles() => candidates;
     }
 
+    private sealed class ListingPip : Pip
+    {
+        public IReadOnlyList<Package> ListInstalled() => GetInstalledPackages_UnSafe();
+
+        public IReadOnlyList<Package> ListUpdates() => GetAvailableUpdates_UnSafe();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void PipListingsOverrideConfiguredFormatOnlyForListingOnly(bool updates, bool listingOnly)
+    {
+        string argumentsFile = Path.Combine(_testRoot, "arguments.txt");
+        string executable = FailingCommandScript.Create(
+            _testRoot, 0, "", "Package Version Latest Type", "------- ------- ------ -----", "pip 24.0 25.0 wheel");
+        string script = File.ReadAllText(executable);
+        script = OperatingSystem.IsWindows()
+            ? script.Replace("@echo off", $"@echo off\r\necho %* > \"{argumentsFile}\"")
+            : script.Replace("#!/bin/sh", $"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argumentsFile}'");
+        File.WriteAllText(executable, script);
+        var manager = new ListingPip
+        {
+            Status = new ManagerStatus { Found = true, ExecutablePath = executable, ExecutableCallArgs = "" },
+        };
+
+        using var scope = listingOnly ? PackageListingScope.EnterListingOnly() : null;
+        Assert.Single(updates ? manager.ListUpdates() : manager.ListInstalled());
+        string expected = updates ? "list --outdated" : "list";
+        if (listingOnly)
+            expected += " --format=columns";
+        string actual = string.Join(" ", File.ReadAllText(argumentsFile).Split(
+            (char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Equal(expected, actual);
+    }
+
+    [Theory]
+    [InlineData("requests==2.31.0")]
+    [InlineData("""[{"name":"requests","version":"2.31.0"}]""")]
+    [InlineData("Package Version")]
+    [InlineData("Package Version\nrequests 2.31.0")]
+    public void UnsupportedPipListingOutputIsIncomplete(string output)
+    {
+        var manager = new Pip();
+        List<Exception> failures = [];
+        using (PackageListingScope.TrackFailures(failures.Add))
+            Assert.Empty(Pip.ParseInstalledPackages(output.Split('\n'), manager.DefaultSource, manager));
+        Assert.IsType<InvalidDataException>(Assert.Single(failures));
+
+        using var scope = PackageListingScope.EnterListingOnly();
+        Assert.Throws<InvalidDataException>(() =>
+            Pip.ParseInstalledPackages(output.Split('\n'), manager.DefaultSource, manager));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MalformedPipRowsKeepOtherRowsNormallyButFailListingOnly(bool updates)
+    {
+        var manager = new Pip();
+        string[] output =
+        [
+            "Package Version Latest Type", "------- ------- ------ -----",
+            "first 1.0 2.0 wheel", updates ? "broken 1.0" : "broken", "last 1.0 2.0 wheel",
+        ];
+        IReadOnlyList<Package> Parse() => updates
+            ? Pip.ParseAvailableUpdates(output, manager.DefaultSource, manager)
+            : Pip.ParseInstalledPackages(output, manager.DefaultSource, manager);
+        List<Exception> failures = [];
+        using (PackageListingScope.TrackFailures(failures.Add))
+            Assert.Equal(["first", "last"], Parse().Select(package => package.Id));
+        Assert.IsType<InvalidDataException>(Assert.Single(failures));
+
+        using var scope = PackageListingScope.EnterListingOnly();
+        Assert.Throws<InvalidDataException>(Parse);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("[notice] A new release of pip is available\n")]
+    [InlineData("Package Version\n------- -------\n\n[notice] A new release of pip is available")]
+    public void EmptyPipListingsAndKnownNoiseRemainComplete(string output)
+    {
+        var manager = new Pip();
+        using var scope = PackageListingScope.EnterListingOnly();
+        Assert.Empty(Pip.ParseInstalledPackages(output.Split('\n'), manager.DefaultSource, manager));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SupportedPipTablesWithKnownNoiseRemainComplete(bool updates)
+    {
+        var manager = new Pip();
+        using var scope = PackageListingScope.EnterListingOnly();
+        var packages = updates
+            ? Pip.ParseAvailableUpdates(
+                File.ReadLines(PackageEngineFixtureFiles.GetPath(Path.Combine("Pip", "outdated-list.txt"))),
+                manager.DefaultSource, manager)
+            : Pip.ParseInstalledPackages(
+                File.ReadLines(PackageEngineFixtureFiles.GetPath(Path.Combine("Pip", "installed-list.txt"))),
+                manager.DefaultSource, manager);
+        Assert.Equal(["requests", "django-reqtools"], packages.Select(package => package.Id));
+    }
+
+    [Fact]
+    public void AFailingPipListIsAFailedListingRatherThanAnEmptyOne()
+    {
+        var pip = new ListingPip
+        {
+            Status = new ManagerStatus
+            {
+                Found = true,
+                ExecutablePath = FailingCommandScript.Create(
+                    _testRoot, 17, "broken environment",
+                    "Package Version Latest Type", "------- ------- ------ -----", "pip 24.0 25.0 wheel"),
+                ExecutableCallArgs = "",
+            },
+        };
+
+        Assert.Equal("pip", Assert.Single(pip.ListInstalled()).Id);
+        Assert.Equal("pip", Assert.Single(pip.ListUpdates()).Id);
+        using var scope = UniGetUI.PackageEngine.Interfaces.PackageListingScope.EnterListingOnly();
+        var installed = Assert.Throws<InvalidOperationException>(pip.ListInstalled);
+        Assert.Contains("17", installed.Message);
+        Assert.Contains("broken environment", installed.Message);
+        Assert.Throws<InvalidOperationException>(pip.ListUpdates);
+    }
+
     [Theory]
     [InlineData(
         @"pip 26.2.1 from C:\Python313\Lib\site-packages\pip (python 3.13)",
@@ -390,7 +528,7 @@ public sealed class PipManagerTests : IDisposable
             }
             """);
 
-        Assert.Equal(["requests", "café", "pytest"], Pip.ParseSimpleIndexProjectNames(json));
+        Assert.Equal(["requests", "café", "pytest"], PyPIIndexClient.ParseSimpleIndexProjectNames(json));
     }
 
     [Theory]
@@ -399,23 +537,96 @@ public sealed class PipManagerTests : IDisposable
     [InlineData("{\"projects\": {\"name\": \"x\"}}")]
     public void SimpleIndexParserRejectsAnIndexWithoutProjects(string json)
     {
-        Assert.Throws<InvalidDataException>(() => Pip.ParseSimpleIndexProjectNames(json));
+        Assert.Throws<InvalidDataException>(() => PyPIIndexClient.ParseSimpleIndexProjectNames(json));
     }
 
     [Fact]
     public void SearchHelpersParseSimpleIndexAndRankPrefixMatchesFirst()
     {
-        var names = Pip.ParseSimpleIndexProjectNames(
+        var names = PyPIIndexClient.ParseSimpleIndexProjectNames(
 
             PackageEngineFixtureFiles.ReadAllText(Path.Combine("Pip", "simple-index.json"))
         );
 
-        var matches = Pip.SelectSearchMatches("req", names);
+        var matches = PyPIIndexClient.SelectSearchMatches("req", names);
 
         Assert.Equal(
             ["req", "requests", "requestium", "requests-cache", "django-reqtools"],
             matches
         );
+    }
+
+    [Fact]
+    public void TheLegacyPipIndexCacheIsMovedToTheSharedNameInsteadOfDownloadedAgain()
+    {
+        string cacheDirectory = Path.Combine(_testRoot, "Cache");
+        string cacheFile = Path.Combine(cacheDirectory, "pypi_simple_index.cache");
+        string legacyFile = Path.Combine(cacheDirectory, "pip_simple_index.cache");
+        Directory.CreateDirectory(cacheDirectory);
+        File.WriteAllLines(legacyFile, ["requests", "pytest"]);
+
+        PyPIIndexClient.TEST_CacheFilePathOverride = cacheFile;
+        PyPIIndexClient.TEST_IndexDownloadOverride = () =>
+            throw new InvalidOperationException("The fresh legacy cache should have been used");
+
+        Assert.Equal(["requests", "pytest"], PyPIIndexClient.GetProjectNames());
+
+        Assert.False(File.Exists(legacyFile));
+        Assert.True(File.Exists(cacheFile));
+    }
+
+    [Fact]
+    public void AStaleLegacyIndexCacheIsDiscardedAndReplacedByAFreshDownload()
+    {
+        string cacheDirectory = Path.Combine(_testRoot, "Cache");
+        string cacheFile = Path.Combine(cacheDirectory, "pypi_simple_index.cache");
+        string legacyFile = Path.Combine(cacheDirectory, "pip_simple_index.cache");
+        Directory.CreateDirectory(cacheDirectory);
+        File.WriteAllLines(legacyFile, ["old"]);
+        File.SetLastWriteTime(legacyFile, DateTime.Now.AddDays(-2));
+
+        PyPIIndexClient.TEST_CacheFilePathOverride = cacheFile;
+        PyPIIndexClient.TEST_IndexDownloadOverride = () => ["requests"];
+
+        Assert.Equal(["requests"], PyPIIndexClient.GetProjectNames());
+
+        Assert.False(File.Exists(legacyFile));
+        Assert.Equal(["requests"], File.ReadAllLines(cacheFile));
+        Assert.Empty(Directory.GetFiles(cacheDirectory, "*.tmp"));
+    }
+
+    [Fact]
+    public void TwoSearchesStartedTogetherShareOneIndexDownload()
+    {
+        string cacheFile = Path.Combine(_testRoot, "Cache", "pypi_simple_index.cache");
+        PyPIIndexClient.TEST_CacheFilePathOverride = cacheFile;
+
+        int downloads = 0;
+        using ManualResetEventSlim release = new();
+        PyPIIndexClient.TEST_IndexDownloadOverride = () =>
+        {
+            Interlocked.Increment(ref downloads);
+            release.Wait(TimeSpan.FromSeconds(30));
+            return ["requests"];
+        };
+
+        Task<string[]> first = Task.Run(() => PyPIIndexClient.GetProjectNames());
+        Assert.True(
+            SpinWait.SpinUntil(() => Volatile.Read(ref downloads) == 1, TimeSpan.FromSeconds(10))
+        );
+
+        Task<string[]> second = Task.Run(() => PyPIIndexClient.GetProjectNames());
+
+        // A second download would be visible while the first is still held; single-flight
+        // leaves the second search waiting on the same task.
+        Assert.False(second.Wait(TimeSpan.FromMilliseconds(200)));
+        Assert.Equal(1, Volatile.Read(ref downloads));
+
+        release.Set();
+
+        Assert.Equal(["requests"], first.GetAwaiter().GetResult());
+        Assert.Equal(["requests"], second.GetAwaiter().GetResult());
+        Assert.Equal(1, downloads);
     }
 
     [Theory]
@@ -815,6 +1026,7 @@ public sealed class PipManagerTests : IDisposable
 
         Assert.True(resolution.Failed);
         Assert.Null(resolution.Version);
+        Assert.Contains("ran out of time", resolution.Error);
     }
 
     [Fact]
@@ -834,6 +1046,139 @@ public sealed class PipManagerTests : IDisposable
                 .WaitAsync(TimeSpan.FromSeconds(10));
 
             Assert.True(resolution.Failed);
+        }
+    }
+
+    [Fact]
+    public async Task ResolveLatestVersionReportsWhyALookupFailed()
+    {
+        Assert.True(PythonVersion.TryParse("3.12.0", out PythonVersion interpreter));
+
+        using HttpClient client = new(new StalledHandler())
+        {
+            Timeout = TimeSpan.FromMilliseconds(200),
+        };
+
+        Pip.VersionResolution resolution = await Pip
+            .ResolveLatestVersionAsync(client, "pip-5787-timeout", interpreter, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(resolution.Failed);
+        Assert.Contains("HttpClient.Timeout", resolution.Error);
+        Assert.Contains("TimeoutException", resolution.Error);
+    }
+
+    [Fact]
+    public void DescribeFailureIncludesEveryInnerException()
+    {
+        var failure = new HttpRequestException(
+            "The SSL connection could not be established, see inner exception.",
+            new InvalidOperationException("RemoteCertificateNameMismatch")
+        );
+
+        Assert.Equal(
+            "HttpRequestException: The SSL connection could not be established, see inner exception."
+                + " ---> InvalidOperationException: RemoteCertificateNameMismatch",
+            Pip.DescribeFailure(failure)
+        );
+    }
+
+    [Fact]
+    public async Task ResolveLatestVersionKeepsTheReasonWhenItFallsBackToACachedVersion()
+    {
+        Assert.True(PythonVersion.TryParse("3.12.0", out PythonVersion interpreter));
+        const string packageId = "pip-5791-cached";
+
+        using HttpClient client = new(new CachedThenFailingHandler());
+
+        Pip.VersionResolution first = await Pip.ResolveLatestVersionAsync(
+            client,
+            packageId,
+            interpreter,
+            CancellationToken.None
+        );
+        Pip.VersionResolution second = await Pip.ResolveLatestVersionAsync(
+            client,
+            packageId,
+            interpreter,
+            CancellationToken.None
+        );
+
+        Assert.Equal("1.0.0", first.Version);
+        Assert.Null(first.Error);
+        Assert.False(second.Failed);
+        Assert.Equal("1.0.0", second.Version);
+        Assert.Contains("connection reset", second.Error);
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("""{"files":[]}""")]
+    public async Task MalformedIndexJsonReportsIncompleteNormallyAndFailsListingOnly(string json)
+    {
+        Assert.True(PythonVersion.TryParse("3.12.0", out PythonVersion interpreter));
+        using HttpClient client = new(new IndexJsonHandler(json));
+        List<Exception> failures = [];
+
+        using (PackageListingScope.TrackFailures(failures.Add))
+        {
+            var resolution = await Pip.ResolveLatestVersionAsync(
+                client, "pip-5764-malformed-index", interpreter, CancellationToken.None);
+            Assert.True(resolution.Failed);
+            Assert.Null(resolution.Version);
+        }
+        Exception failure = Assert.Single(failures);
+        Assert.True(failure is System.Text.Json.JsonException or InvalidDataException);
+
+        using var scope = PackageListingScope.EnterListingOnly();
+        var strictFailure = await Assert.ThrowsAnyAsync<Exception>(() =>
+            Pip.ResolveLatestVersionAsync(client, "pip-5764-malformed-index", interpreter, CancellationToken.None));
+        Assert.Equal(failure.GetType(), strictFailure.GetType());
+    }
+
+    private sealed class IndexJsonHandler(string json) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        ) => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(json),
+        });
+    }
+
+    private sealed class CachedThenFailingHandler : HttpMessageHandler
+    {
+        private int _calls;
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        )
+        {
+            if (Interlocked.Increment(ref _calls) > 1)
+                throw new HttpRequestException("connection reset");
+
+            var response = new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    """{"versions":["1.0.0"],"files":[{"filename":"pip_5791_cached-1.0.0-py3-none-any.whl"}]}"""
+                ),
+            };
+            response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"v1\"");
+            return Task.FromResult(response);
+        }
+    }
+
+    private sealed class StalledHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        )
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException();
         }
     }
 }

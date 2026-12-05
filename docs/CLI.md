@@ -190,7 +190,7 @@ Related environment variables:
   - `--name` maps to `--key` on `backup cloud download` and `backup cloud restore`
 - Boolean options use explicit values such as `--enabled true` or `--wait false`.
 - `--detach` is shorthand for asynchronous package operations (`--wait false`).
-- `--manager` uses stable manager ids, not GUI labels. Current ids: `apt`, `aur`, `bun`, `cargo`, `chocolatey`, `dnf`, `dotnet-tool`, `flatpak`, `homebrew`, `npm`, `pacman`, `pip`, `pwsh`, `scoop`, `snap`, `vcpkg`, `winget`, and `winps`.
+- `--manager` uses stable manager ids, not GUI labels. Current ids: `apt`, `aur`, `bun`, `cargo`, `chocolatey`, `dnf`, `dotnet-tool`, `flatpak`, `homebrew`, `macports`, `npm`, `pacman`, `pip`, `pwsh`, `scoop`, `snap`, `uv`, `vcpkg`, `winget`, and `winps`.
 
 ## Command reference
 
@@ -482,6 +482,7 @@ Maintenance actions, as `manager action --action` accepts them:
 | `install-scoop`, `uninstall-scoop` | Scoop (Windows) | Installs Scoop (elevated), or removes it with every package it installed. |
 | `cleanup-scoop` | Scoop (Windows) | Removes old app versions, per user and machine-wide (the machine-wide half is elevated), then empties Scoop's download cache, which both scopes share. |
 | `clear-cache` | Chocolatey, Pip, Npm, Bun, .NET Tool, Homebrew | Runs the manager's own cache-cleaning command. |
+| `selfupdate` | MacPorts (macOS) | Runs `port selfupdate`, which updates MacPorts and syncs its list of ports. Elevated; listed only when an elevator is available. |
 
 Actions that need the manager's own executable are only listed once the manager has been found. `repair-winget`, `reset-sources` and `install-scoop` are listed even when it has not. A maintenance command that runs for more than 15 minutes is stopped and reported as failed.
 
@@ -492,15 +493,23 @@ for each manager across restarts, in `ManagerHealth.json` in its data folder:
 
 | Field | Meaning |
 | --- | --- |
-| `state` | `loading` (still starting), `unknown` (nothing listed yet), `healthy`, `failing`, `malfunctioning`, `not-found` or `disabled`. |
-| `needsAttention` | `true` when the app shows its health banner: a malfunction, or a listing that failed at least twice in a row with its last failure in the past 24 hours. For WinGet, Apt, Dnf and Pacman a single failed installed listing is enough. |
-| `failingListing` | `search`, `installed` or `updates`: the listing that failed most recently, or `installed` for a malfunction. |
-| `reason`, `consecutiveFailures` | The failing listing's last error and how many times in a row it failed. |
-| `search`, `installed`, `updates` | Per listing: `lastSuccessUtc`, `lastFailureUtc`, `lastFailureReason`, `lastFailureWasTimeout`, `consecutiveFailures`, `lastPackageCount`, `lastFastRepairUtc`, `lastFastRepairReason` (a first attempt that failed and was retried) and `recentDurationsMs` (the last ten). |
+| `state` | `loading` (still starting), `unknown` (nothing listed yet), `healthy`, `incomplete` (the manager answered, but its last listing of some kind skipped a source it could not reach), `failing`, `malfunctioning`, `not-found` or `disabled`. |
+| `needsAttention` | `true` when the app shows its health banner: a malfunction, or a listing that failed at least twice in a row with its last failure in the past 24 hours. For WinGet, Apt, Dnf and Pacman a single failed installed listing is enough, unless it timed out. A listing that keeps timing out needs attention only if no listing of that manager has succeeded since its failures began, so a manager that is only slow while the network comes up is not reported. |
+| `failingListing` | `search`, `installed` or `updates`: the listing that failed most recently, or `installed` for a malfunction. When `incomplete`, the listing that was last incomplete. |
+| `reason`, `consecutiveFailures` | The failing listing's last error and how many times in a row it failed. When `incomplete`, what was left out, and no failure count. |
+| `search`, `installed`, `updates` | Per listing: `lastSuccessUtc`, `lastFailureUtc`, `lastFailureReason`, `lastFailureWasTimeout` (the failure, or the first attempt it retried, timed out), `consecutiveFailures`, `failureStreakStartUtc` (when the current run of failures began), `lastPackageCount`, `lastFastRepairUtc`, `lastFastRepairReason` (a first attempt that failed and was retried), `lastIncompleteUtc`, `lastIncompleteReason` (set while the latest listing of that kind was incomplete, cleared by a complete one) and `recentDurationsMs` (the last ten). |
 
-A manager is `malfunctioning` when it is ready, its installed listing succeeded and returned no package
-at all, and a working installation of it always lists something (WinGet, Apt, Dnf and Pacman). The
-`DisableWinGetMalfunctionDetector` setting still turns this off for WinGet.
+A listing that only skipped unreachable sources neither counts as a failure nor needs attention;
+`lastSuccessUtc` and `lastPackageCount` only move on a complete listing. Any other incomplete
+listing, such as a manager that exited with an error or output that could not be read, still
+counts as a failure.
+
+A manager is `malfunctioning` when it is ready, its latest installed listing was complete, succeeded
+and returned no package at all, and a working installation of it always lists something (WinGet,
+Apt, Dnf and Pacman). The `DisableWinGetMalfunctionDetector` setting still turns this off for WinGet.
+
+`needsAttention` here reflects the whole record. The app's health popup, and the terminal UI's
+startup warning, additionally only report a failure or malfunction seen since the app started.
 
 ### Sources
 
@@ -594,6 +603,8 @@ Windows only. A folder rule names the subfolder of the current user's Start Menu
 | `bundle remove` | `--id <package-id>` | `--manager <id>`, `--source <source>`, `--version <version>`, `--scope <scope>`, `--pre-release`, `--selection <mode>` | Removes matching package entries from the bundle. |
 | `bundle install` | None | `--include-installed true\|false`, `--elevated true\|false`, `--interactive true\|false`, `--skip-hash true\|false` | Installs the bundle through UniGetUI’s shared operation pipeline. |
 
+An explicitly requested scope on a bundle entry is used for its installation while other inherited options continue to follow manager defaults.
+
 ### Packages
 
 | Command | Required options | Optional options | Notes |
@@ -615,6 +626,8 @@ Windows only. A folder rule names the subfolder of the current user's Start Menu
 | `package ignored remove` | `--id <package-id>` | `--manager <id>`, `--version <version>`, `--source <source>` | Removes an ignored-update rule. |
 | `package update-all` | None | `--manager <id>`, `--wait true\|false`, `--timeout <seconds>`, `--delay <seconds>` | Queues an update for every available update and returns their operation ids. With `--wait true`, waits for all of them (default timeout 3600 seconds) and exits with `1` if any did not succeed or the wait timed out. Works in headless sessions. |
 | `package update-manager` | `--manager <id>` | `--wait true\|false`, `--timeout <seconds>`, `--delay <seconds>` | Same as `package update-all --manager <id>`. |
+
+For package operations, `--scope` accepts `user` or `local` and `machine` or `global` case-insensitively; these labels are manager-relative and do not establish operating-system ownership.
 
 ## Headless behavior
 
@@ -645,7 +658,7 @@ These parameters are accepted by the app executables in addition to the automati
 | Parameter | Meaning | Notes |
 | --- | --- | --- |
 | `--daemon` | Starts UniGetUI minimized to the notification area. | Requires the corresponding startup setting. |
-| `--updateapps` | Forces automatic installation of available updates. | Historical compatibility flag. |
+| `--updateapps` | Forces automatic installation of available updates. | Historical compatibility flag. Skips a package whose installed version its manager could not read, unless it is marked for automatic updates. |
 | `--uninstall-unigetui` | Unregisters UniGetUI from the notification panel and quits. | Historical; only valid for specific old versions. |
 | `--uninstall-wingetui` | Unregisters the legacy WingetUI install from the notification panel and quits. | Historical; used by the WingetUI uninstaller. |
 | `--migrate-wingetui-to-unigetui` | Migrates legacy WingetUI data and shortcuts, then quits. | Migration helper. |

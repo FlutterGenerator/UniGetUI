@@ -331,8 +331,17 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
         public bool ReportedApplicationCurrentlyRunning(int returnCode) =>
             WinGetPkgOperationHelper.ReportedApplicationCurrentlyRunning(returnCode);
 
+        public bool ReportedWindowsInstallerBusy(IReadOnlyList<string> processOutput, int returnCode) =>
+            WinGetPkgOperationHelper.ReportedWindowsInstallerBusy(processOutput, returnCode);
+
+        public Task WaitForWindowsInstallerAsync(CancellationToken cancellationToken) =>
+            WindowsInstallerLock.WaitBeforeRetryAsync(cancellationToken);
+
         public bool HonorsIntegrityCheckSkipWhenElevated =>
             SelectedCliToolKind is WinGetCliToolKind.BundledPinget;
+
+        protected override bool IsUpdateSuppressed(UniGetUI.PackageEngine.Interfaces.IPackage update) =>
+            WinGetPkgOperationHelper.IsStuckUpgradeLoop(update);
 
         public override bool CanUpdateToExactVersion =>
             SelectedCliToolKind is WinGetCliToolKind.SystemWinGet
@@ -1024,6 +1033,12 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
             try
             {
                 TryRepairTempFolderPermissions();
+                if (TryReloadMissingExecutable())
+                {
+                    NO_PACKAGES_HAVE_BEEN_LOADED = false;
+                    return;
+                }
+
                 if (WinGetHelper.Instance is NativeWinGetHelper)
                 {
                     if (
@@ -1116,6 +1131,8 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
                 Logger.Error(ex);
             }
         }
+
+        protected override bool IndexRefreshUpdatesOnlyCatalogues => true;
 
         public override void RefreshPackageIndexes()
         {

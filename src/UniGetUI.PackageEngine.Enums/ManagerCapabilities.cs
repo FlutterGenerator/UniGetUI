@@ -42,6 +42,9 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
         // False when the installed inventory cannot tell which source a package came from (Chocolatey
         // assigns its default source; a macOS .pkg receipt or app records no feed).
         public bool InstalledPackagesKeepTheirSource = true;
+        // False when the scope a manager puts on installed and update rows is a placeholder rather
+        // than where the package lives (Pip labels every row machine), so it cannot contradict a requested scope.
+        public bool ReportsReliableInstalledScope = true;
         public bool CanDownloadInstaller = false;
         public bool CanUninstallPreviousVersionsAfterUpdate = false;
         public bool CanListDependencies = false;
@@ -51,6 +54,9 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
         public bool SupportsCustomVersionsOnUpdate = true;
         public bool SupportsCustomArchitectures = false;
         public string[] SupportedCustomArchitectures = [];
+        // True when the install-options GUI offers the section that lets the user pick which
+        // Python interpreter a tool runs on (uv).
+        public bool SupportsCustomPythonInterpreters = false;
         public bool SupportsCustomScopes = false;
         // Whether a custom scope can be applied to update/uninstall too, not just install
         // (e.g. Windows PowerShell 5.x's Update-Module has no -Scope parameter)

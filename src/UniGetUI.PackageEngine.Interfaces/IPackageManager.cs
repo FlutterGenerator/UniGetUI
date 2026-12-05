@@ -39,6 +39,13 @@ namespace UniGetUI.PackageEngine.Interfaces
         /// </summary>
         public bool IdentifiersAreQuotedOnCommandLine { get; }
 
+        public void PrepareProcessEnvironment(IDictionary<string, string?> environment) { }
+        public void PrepareProcessEnvironment(
+            IDictionary<string, string?> environment,
+            bool isBackgroundOperation,
+            string packageName
+        ) => PrepareProcessEnvironment(environment);
+
         /// <summary>
         /// Compares two version strings using this manager's ecosystem semantics, returning a
         /// negative number, zero or a positive number in the usual way, or null when the two
@@ -90,6 +97,18 @@ namespace UniGetUI.PackageEngine.Interfaces
         /// </summary>
         public IReadOnlyList<IPackage> GetAvailableUpdates();
 
+        /// <summary>
+        /// Lists the available updates and reports, for this call only, whether the listing failed
+        /// or did not run. Unlike <see cref="LastUpdatesListingFailed"/>, another listing running
+        /// at the same time cannot change the result.
+        /// </summary>
+        public IReadOnlyList<IPackage> GetAvailableUpdates(out bool failed)
+        {
+            var packages = GetAvailableUpdates();
+            failed = LastUpdatesListingFailed;
+            return packages;
+        }
+
         public bool LastUpdatesListingFailed { get; }
 
         public bool LastInstalledListingFailed { get; }
@@ -99,6 +118,17 @@ namespace UniGetUI.PackageEngine.Interfaces
         /// This method is fail-safe and will return an empty array if an error occurs.
         /// </summary>
         public IReadOnlyList<IPackage> GetInstalledPackages();
+
+        /// <summary>
+        /// Lists the installed packages and reports, for this call only, whether the listing failed
+        /// or did not run; see <see cref="GetAvailableUpdates(out bool)"/>.
+        /// </summary>
+        public IReadOnlyList<IPackage> GetInstalledPackages(out bool failed)
+        {
+            var packages = GetInstalledPackages();
+            failed = LastInstalledListingFailed;
+            return packages;
+        }
 
         public long InstalledPackagesGeneration { get; }
 
@@ -118,6 +148,14 @@ namespace UniGetUI.PackageEngine.Interfaces
         /// an example
         /// </summary>
         public void AttemptFastRepair();
+
+        /// <summary>
+        /// Re-detects and reloads the manager when its cached executable path no longer exists on
+        /// disk (for example after an in-place upgrade switched install locations, such as
+        /// PowerShell 7 MSI to MSIX). Returns true when the manager is ready with an existing
+        /// executable afterwards.
+        /// </summary>
+        public bool TryReloadMissingExecutable() => false;
 
         /// <summary>
         /// Find all available executable files that apply to this package manager

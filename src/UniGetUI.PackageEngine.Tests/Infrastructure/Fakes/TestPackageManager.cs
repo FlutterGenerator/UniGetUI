@@ -101,6 +101,10 @@ public sealed class TestPackageManager : PackageManager
 
     public int RefreshPackageIndexesCalls { get; private set; }
 
+    public bool RefreshUpdatesOnlyCatalogues { get; set; }
+
+    protected override bool IndexRefreshUpdatesOnlyCatalogues => RefreshUpdatesOnlyCatalogues;
+
     public string? LastQuery { get; private set; }
 
     public CancellationToken CurrentListingCancellation => ListingCancellationToken;
@@ -150,6 +154,11 @@ public sealed class TestPackageManager : PackageManager
         UpdateTargetEligibility is { } eligibility
             ? eligibility(update, version)
             : base.IsEligibleUpdateTarget(update, version);
+
+    public Action<IDictionary<string, string?>>? ProcessEnvironment { get; set; }
+
+    public override void PrepareProcessEnvironment(IDictionary<string, string?> environment) =>
+        ProcessEnvironment?.Invoke(environment);
 
     public override bool InstallerUrlFollowsPackageVersion => _installerUrlFollowsPackageVersion;
 

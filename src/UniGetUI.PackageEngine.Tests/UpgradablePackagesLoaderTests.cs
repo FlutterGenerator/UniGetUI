@@ -4,6 +4,7 @@ using UniGetUI.Core.SettingsEngine;
 using UniGetUI.Core.SettingsEngine.SecureSettings;
 using UniGetUI.Interface.Enums;
 using UniGetUI.PackageEngine.Classes.Packages.Classes;
+using UniGetUI.PackageEngine.Managers.MacPortsManager;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
 using UniGetUI.PackageEngine.Serializable;
@@ -40,6 +41,53 @@ public sealed class UpgradablePackagesLoaderTests : IDisposable
         {
             Directory.Delete(_testRoot, recursive: true);
         }
+    }
+
+    // port outdated lists "2.0_0 < 1.5_0 (epoch 0 < 1)" and rebuilds of the same version: both are real updates.
+    [Theory]
+    [InlineData("libfoo                         2.0_0 < 1.5_0 (epoch 0 < 1)")]
+    [InlineData("libbar                         3.1_0 < 3.1_0 (platform darwin 24 != darwin 25)")]
+    public async Task EvaluatePackageAsync_KeepsMacPortsUpdatesThatDoNotRaiseTheVersion(string line)
+    {
+        var manager = new MacPorts();
+        _ = new InstalledPackagesLoader([manager]);
+        _ = new DiscoverablePackagesLoader([manager]);
+        var loader = new TestUpgradablePackagesLoader([manager]);
+        var outdated = Assert.Single(
+            MacPortsOutput.ParseOutdated([line])
+        );
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId(outdated.Name)
+            .WithVersion(outdated.InstalledVersion)
+            .WithNewVersion(outdated.NewVersion)
+            .Build();
+
+        Assert.True(await loader.EvaluatePackageAsync(package));
+    }
+
+    // "2.5_0 < 2.4_0 (epoch 0 < 1)" stays within major 2, so skipping major updates keeps it.
+    [Theory]
+    [InlineData("1:2.4_0", true)]
+    [InlineData("1:3.0_0", false)]
+    public async Task EvaluatePackageAsync_SkipsMajorUpdatesWithoutCountingTheEpoch(string newVersion, bool kept)
+    {
+        var manager = new MacPorts();
+        _ = new InstalledPackagesLoader([manager]);
+        _ = new DiscoverablePackagesLoader([manager]);
+        var loader = new TestUpgradablePackagesLoader([manager]);
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("libfoo")
+            .WithVersion("2.5_0")
+            .WithNewVersion(newVersion)
+            .Build();
+        InstallOptionsFactory.SaveForPackage(
+            new InstallOptions { OverridesNextLevelOpts = true, SkipMajorUpdates = true },
+            package
+        );
+
+        Assert.Equal(kept, await loader.EvaluatePackageAsync(package));
     }
 
     [Fact]
@@ -196,6 +244,53 @@ public sealed class UpgradablePackagesLoaderTests : IDisposable
         Assert.False(await loader.EvaluatePackageAsync(ignoredPackage));
         Assert.Contains("Contoso.Ignored", loader.IgnoredPackages.Keys);
         Assert.False(await loader.EvaluatePackageAsync(supersededPackage));
+    }
+
+    [Fact]
+    public async Task IgnoreUpdatesAsync_RemovesTheListedUpdateWhenGivenAnotherInstanceOfIt()
+    {
+        var manager = new PackageManagerBuilder().Build();
+        _ = new InstalledPackagesLoader([manager]);
+        _ = new DiscoverablePackagesLoader([manager]);
+        var loader = new TestUpgradablePackagesLoader([manager]);
+        var listed = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .WithNewVersion("2.0.0")
+            .Build();
+        var installed = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .Build();
+        await loader.AddForeign(listed);
+
+        await loader.IgnoreUpdatesAsync(installed);
+
+        Assert.False(loader.Contains(listed));
+        Assert.Same(listed, loader.IgnoredPackages["Contoso.Tool"]);
+        Assert.True(await listed.HasUpdatesIgnoredAsync());
+    }
+
+    [Fact]
+    public async Task IgnoreUpdatesAsync_RecordsTheRuleEvenWhenNoUpdateIsListed()
+    {
+        var manager = new PackageManagerBuilder().Build();
+        _ = new InstalledPackagesLoader([manager]);
+        _ = new DiscoverablePackagesLoader([manager]);
+        var loader = new TestUpgradablePackagesLoader([manager]);
+        var installed = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .Build();
+
+        await loader.IgnoreUpdatesAsync(installed, "2.0.0");
+
+        Assert.Empty(loader.IgnoredPackages);
+        Assert.True(await installed.HasUpdatesIgnoredAsync("2.0.0"));
+        Assert.False(await installed.HasUpdatesIgnoredAsync("3.0.0"));
     }
 
     // Regression test for issue #5293: the installed version carried a Homebrew build revision

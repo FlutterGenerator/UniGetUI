@@ -1,8 +1,10 @@
 using NUnit.Framework;
+using UniGetUI.Core.SettingsEngine;
 using UniGetUI.PackageEngine.Classes.Packages.Classes;
 using UniGetUI.PackageEngine.Operations;
 using UniGetUI.PackageEngine.Operations.History;
 using UniGetUI.PackageEngine.PackageLoader;
+using UniGetUI.Tui.FakeData;
 using UniGetUI.Tui.Infrastructure;
 using UniGetUI.Tui.Views.Dialogs;
 using UniGetUI.Tui.Views.Pages;
@@ -22,11 +24,11 @@ internal sealed class PackagePagesE2ETests : TuiE2ETestBase
     public async Task InstalledPage_ListsSeededPackages_FiltersAndShowsDetails()
     {
         await ResetAsync(TuiPageIds.Installed);
-        await WaitForTextAsync("Installed Packages", "Contoso Editor", "Woodgrove Vault", "16 packages  ·");
+        await WaitForTextAsync("Installed Packages", "Contoso Editor", "Woodgrove Vault", "18 packages  ·");
 
         await EnterPage();
         await FilterPackagesAsync("Woodgrove");
-        await WaitForTextAsync("1 of 16 shown");
+        await WaitForTextAsync("1 of 18 shown");
         await WaitForNoTextAsync("Contoso Editor");
 
         await Key(K.Enter);
@@ -43,14 +45,14 @@ internal sealed class PackagePagesE2ETests : TuiE2ETestBase
         await WaitForTextAsync("Software Updates", "Northwind Terminal", "1.20.1");
         await EnterPage();
         await FilterPackagesAsync("Northwind Terminal");
-        await WaitForTextAsync("1 of 13 shown");
+        await WaitForTextAsync("1 of 15 shown");
 
         await Type("u");
         await WaitForOperationsToFinishAsync();
 
         NAssert.That(InstalledVersion("Winget", "Northwind.Terminal"), Is.EqualTo("1.20.1"));
         await WaitUntilAsync(() => UpgradablePackagesLoader.Instance.Packages.All(p => p.Id != "Northwind.Terminal"), "update to leave the Updates list");
-        await WaitForTextAsync("of 12 shown");
+        await WaitForTextAsync("of 14 shown");
         var record = OperationHistoryStore.GetAll().Single(r => r.PackageId == "Northwind.Terminal");
         NAssert.That(record.Status, Is.EqualTo(OperationHistoryRecord.StatusSucceeded));
         NAssert.That(record.Kind, Is.EqualTo("update-package"));
@@ -71,7 +73,7 @@ internal sealed class PackagePagesE2ETests : TuiE2ETestBase
         NAssert.That(InstalledVersion("Winget", "Contoso.PhotoStudio"), Is.EqualTo("2025.1"));
         await WaitUntilAsync(() => InstalledPackagesLoader.Instance.Packages.Any(p => p.Id == "Contoso.PhotoStudio"), "the package to appear as installed");
         await OnUi(() => Window.NavigateTo(TuiPageIds.Installed));
-        await WaitForTextAsync("Contoso Photo Studio", "17 packages  ·");
+        await WaitForTextAsync("Contoso Photo Studio", "19 packages  ·");
     }
 
     [Test]
@@ -109,7 +111,7 @@ internal sealed class PackagePagesE2ETests : TuiE2ETestBase
         await Key(K.Enter);
         await WaitForOperationsToFinishAsync();
         NAssert.That(InstalledVersion("Winget", "Woodgrove.Vault"), Is.Null);
-        await WaitForTextAsync("of 15 shown");
+        await WaitForTextAsync("of 17 shown");
     }
 
     [Test]
@@ -131,14 +133,14 @@ internal sealed class PackagePagesE2ETests : TuiE2ETestBase
     public async Task UpdatesPage_SelectionAndBulkUpdate()
     {
         await ResetAsync(TuiPageIds.Updates);
-        await WaitForTextAsync("·  13 selected");
+        await WaitForTextAsync("·  15 selected");
         await EnterPage();
         await Key(K.A, RawModifiers.Control);
         await WaitForTextAsync("·  0 selected");
 
         // Select two rows with Space, then update the selection.
         await FilterPackagesAsync("fabrikam-");
-        await WaitForTextAsync("2 of 13 shown");
+        await WaitForTextAsync("2 of 15 shown");
         await Key(K.Space);
         await Key(K.Down);
         await Key(K.Space);
@@ -252,6 +254,66 @@ internal sealed class PackagePagesE2ETests : TuiE2ETestBase
         await ChooseAsync("1 week");
         await WaitUntilAsync(() => UpgradablePackagesLoader.Instance.Packages.All(p => p.Id != "Northwind.Terminal"), "updates to be paused");
         NAssert.That(IgnoredUpdatesDatabase.GetDatabase().Single(kv => kv.Key.Contains("Northwind.Terminal")).Value, Does.StartWith("<"));
+    }
+
+    [Test]
+    public async Task ScheduledInstall_SkipsAnUpdateWhoseInstalledVersionIsUnknown()
+    {
+        try
+        {
+            await ResetAsync(TuiPageIds.Updates);
+            FakeStateStore.Update(Env.StatePath, s =>
+                s.Installed.Single(p => p.Manager == "Winget" && p.Id == "Northwind.Terminal").Version = "Unknown");
+            await OnUi(() =>
+            {
+                Settings.Set(Settings.K.DisableAutoCheckforUpdates, true);
+                Settings.Set(Settings.K.AutomaticallyUpdatePackages, true);
+            });
+
+            await UpgradablePackagesLoader.Instance.ReloadPackages();
+            await WaitUntilAsync(() => InstalledVersion("Winget", "Contoso.Editor") == "4.3.1", "the scheduled install", TimeSpan.FromSeconds(40));
+            await WaitForOperationsToFinishAsync();
+            NAssert.That(InstalledVersion("Winget", "Northwind.Terminal"), Is.EqualTo("Unknown"));
+
+            await EnterPage();
+            await FilterPackagesAsync("Northwind Terminal");
+            await Type("o");
+            await WaitUntilAsync(() => TuiModal.Top is InstallOptionsDialog { StateLoaded: true }, "the options to load");
+            await WaitForTextAsync("could not be read");
+        }
+        finally
+        {
+            await OnUi(() =>
+            {
+                TuiModal.CloseAll();
+                Settings.Set(Settings.K.AutomaticallyUpdatePackages, false);
+                Settings.Set(Settings.K.DisableAutoCheckforUpdates, false);
+            });
+        }
+    }
+
+    [Test]
+    public async Task UpdateAppsOnStart_SkipsAnUpdateWhoseInstalledVersionIsUnknown()
+    {
+        TuiCommandLine? startup = TuiStartup.Current;
+        try
+        {
+            await ResetAsync(TuiPageIds.Updates);
+            FakeStateStore.Update(Env.StatePath, s =>
+                s.Installed.Single(p => p.Manager == "Winget" && p.Id == "Northwind.Terminal").Version = "Unknown");
+            await UpgradablePackagesLoader.Instance.ReloadPackages();
+            await WaitUntilAsync(() => UpgradablePackagesLoader.Instance.Packages.Any(p => p.Id == "Northwind.Terminal"), "the unknown-version update to be listed");
+
+            TuiStartup.Current = TuiCommandLine.Parse(["--fake-data", "--updateapps"]);
+            await OnUi(() => TuiUpdatesPolicy.OnUpdatesLoadedAsync(firstLoad: true));
+            await WaitUntilAsync(() => InstalledVersion("Winget", "Contoso.Editor") == "4.3.1", "the --updateapps install", TimeSpan.FromSeconds(40));
+            await WaitForOperationsToFinishAsync();
+            NAssert.That(InstalledVersion("Winget", "Northwind.Terminal"), Is.EqualTo("Unknown"));
+        }
+        finally
+        {
+            TuiStartup.Current = startup;
+        }
     }
 
     [Test]
@@ -446,7 +508,7 @@ internal sealed class PackagePagesE2ETests : TuiE2ETestBase
         await WaitUntilAsync(() => File.Exists(path), "the CSV file");
         string csv = File.ReadAllText(path);
         NAssert.That(csv, Does.StartWith("﻿Name,Id,Version,Source,Manager").Or.StartWith("Name,Id,Version,Source,Manager"));
-        NAssert.That(csv.Split('\n', StringSplitOptions.RemoveEmptyEntries), Has.Length.EqualTo(17));
+        NAssert.That(csv.Split('\n', StringSplitOptions.RemoveEmptyEntries), Has.Length.EqualTo(19));
         NAssert.That(csv, Does.Contain("Woodgrove Vault,Woodgrove.Vault,7.4.1"));
     }
 

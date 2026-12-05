@@ -15,6 +15,7 @@ using UniGetUI.Avalonia.Views.DialogPages;
 using UniGetUI.Avalonia.Views.Pages;
 using UniGetUI.Avalonia.Views.Pages.LogPages;
 using UniGetUI.Avalonia.Views.Pages.SettingsPages;
+using UniGetUI.Core.Classes;
 using UniGetUI.Core.Data;
 using UniGetUI.Core.Logging;
 using UniGetUI.Core.SettingsEngine;
@@ -54,6 +55,7 @@ public partial class MainWindowViewModel : ViewModelBase
     private ManagerLogsPage? ManagerLogPage;
     private OperationHistoryPage? OperationHistoryPage;
     private ManagerHealthPage? _managerHealthPage;
+    private MorePage? _morePage;
     private HelpPage? HelpPage;
     private ReleaseNotesPage? ReleaseNotesPage;
 
@@ -63,6 +65,7 @@ public partial class MainWindowViewModel : ViewModelBase
     public PageType CurrentPage_t => _currentPage;
     private readonly List<PageType> NavigationHistory = new();
     private readonly SemaphoreSlim _navigationSemaphore = new(1, 1);
+    private readonly NavigationCoalescer _navigationCoalescer = new();
 
     [ObservableProperty]
     private object? _currentPageContent;
@@ -102,6 +105,9 @@ public partial class MainWindowViewModel : ViewModelBase
     // Red badge on the chevron when the panel is collapsed and an operation failed
     // (failures no longer pop a toast; expanded, the failure is already visible).
     public bool ShowFailedOperationBadge => OperationsPanelVisible && !OperationsPanelExpanded && HasFailedOperations;
+
+    public bool CanCancelAllOperations =>
+        Operations.Count(o => o.Operation.Status is OperationStatus.InQueue or OperationStatus.Running) > 1;
 
     public string OperationsHeaderText
     {
@@ -167,6 +173,7 @@ public partial class MainWindowViewModel : ViewModelBase
             OnPropertyChanged(nameof(OperationsHeaderText));
             OnPropertyChanged(nameof(HasFailedOperations));
             OnPropertyChanged(nameof(ShowFailedOperationBadge));
+            OnPropertyChanged(nameof(CanCancelAllOperations));
             MaybeShowBatchSummaryToast();
             ShutdownController.OnOperationsChanged();
         });
@@ -558,10 +565,15 @@ public partial class MainWindowViewModel : ViewModelBase
 
         if (UpgradablePackagesLoader.Instance is { } upgLoader)
         {
-            upgLoader.FinishedLoading += (_, _) => Dispatcher.UIThread.Post(() =>
+            upgLoader.FinishedLoading += (_, e) =>
             {
-                foreach (var session in _extensions.Values) _ = session.CheckForUpdatesAsync();
-            });
+                // Extension update checks may fetch; a remote rescan only lists.
+                if (e.ListingOnly) return;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    foreach (var session in _extensions.Values) _ = session.CheckForUpdatesAsync();
+                });
+            };
             upgLoader.PackagesChanged += (_, _) =>
                 Dispatcher.UIThread.Post(() =>
                 {
@@ -586,6 +598,7 @@ public partial class MainWindowViewModel : ViewModelBase
         Sidebar.BundlesBadgeVisible = BundlesPage.HasUnsavedChanges;
 
         Sidebar.NavigationRequested += (_, pageType) => NavigateTo(pageType);
+        Sidebar.ExtensionsRequested += (_, _) => OpenSettingsPage(typeof(ExtensionsHomepage));
 
         AvaloniaAutoUpdater.UpdateAvailable += (version, userAsked) => Dispatcher.UIThread.Post(() =>
         {
@@ -638,6 +651,7 @@ public partial class MainWindowViewModel : ViewModelBase
             OnPropertyChanged(nameof(OperationsHeaderText));
             OnPropertyChanged(nameof(HasFailedOperations));
             OnPropertyChanged(nameof(ShowFailedOperationBadge));
+            OnPropertyChanged(nameof(CanCancelAllOperations));
             ShutdownController.OnOperationsChanged();
         };
 
@@ -686,7 +700,10 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public void RefreshManagerHealthBanner()
     {
-        var unhealthy = ManagerHealthEvaluator.ManagersNeedingAttention(PEInterface.Managers);
+        var unhealthy = ManagerHealthEvaluator.ManagersNeedingAttention(
+            PEInterface.Managers,
+            ManagerHealthStore.SessionStartedUtc
+        );
         string key = string.Join("|", unhealthy.Select(report => $"{report.Manager.Name}:{report.State}"));
         if (unhealthy.Count == 0)
         {
@@ -928,6 +945,85 @@ public partial class MainWindowViewModel : ViewModelBase
         else if (ReferenceEquals(leftPage, ReleaseNotesPage)) { ReleaseNotesPage?.Dispose(); ReleaseNotesPage = null; }
     }
 
+    // True while the window is off screen (hidden to the tray or minimized) and the current page
+    // has been told to stop its periodic work through OnLeave.
+    private bool _suspendedForBackground;
+
+    // A Help address asked for while the Help page was released (window hidden to the tray);
+    // applied when the page is rebuilt.
+    private string? _pendingHelpAttachment;
+
+    /// <summary>
+    /// Called when the main window goes off screen. Pages only stop their periodic work in
+    /// OnLeave, which navigation calls, so without this the page that was open when the window
+    /// was hidden to the tray kept running in the background indefinitely: the Software Catalog
+    /// rescans the installed and upgradable lists every two seconds, Manager Health keeps
+    /// refreshing, the log pages keep the whole log in memory, and Help / Release Notes keep a
+    /// WebView2 process cluster alive.
+    ///
+    /// What is done depends on how far away the window went, so that minimizing never costs the
+    /// user their place:
+    /// - Settings pages are never touched: their OnLeave resets them to the settings home page.
+    /// - Help and Release Notes do no periodic work, and Help's OnEnter goes back to the address
+    ///   it was opened with, discarding any link followed since. They get no OnLeave/OnEnter;
+    ///   they are only dropped when the window is hidden, and rebuilt when it is shown again.
+    /// - The log pages clear the log in OnLeave and reload it in OnEnter, which loses the scroll
+    ///   position. That only happens when the window is hidden, not when it is minimized.
+    /// - Every other page is suspended in both cases.
+    /// </summary>
+    /// <param name="releaseWebViews">
+    /// True when the window was hidden (not merely minimized).
+    /// </param>
+    public void SuspendForBackground(bool releaseWebViews)
+    {
+        var page = CurrentPageContent as Control;
+        bool hidden = releaseWebViews;
+
+        if (page is SettingsBasePage) return;
+
+        if (page is not null && (ReferenceEquals(page, HelpPage) || ReferenceEquals(page, ReleaseNotesPage)))
+        {
+            if (!hidden) return;
+
+            _suspendedForBackground = true;
+            CurrentPageContent = null;
+            ReleaseWebViewPage(page);
+        }
+        else if (!_suspendedForBackground && (hidden || !IsLogPage(page)))
+        {
+            _suspendedForBackground = true;
+            (page as IEnterLeaveListener)?.OnLeave();
+        }
+
+        // Whatever the window was showing is now garbage worth handing back.
+        IdleMemoryTrimmer.Request();
+    }
+
+    private static bool IsLogPage(Control? page) => page is BaseLogPage or global::UniGetUI.Avalonia.Views.Pages.LogPages.OperationHistoryPage;
+
+    /// <summary>
+    /// Called when the main window comes back on screen; undoes <see cref="SuspendForBackground"/>.
+    /// </summary>
+    public void ResumeFromBackground()
+    {
+        if (!_suspendedForBackground) return;
+        _suspendedForBackground = false;
+
+        if (CurrentPageContent is null && _currentPage is not PageType.Null)
+        {
+            // A released Help or Release Notes page: a new one loads its own start address.
+            CurrentPageContent = GetPageForType(_currentPage);
+            if (_pendingHelpAttachment is { } attachment)
+            {
+                _pendingHelpAttachment = null;
+                HelpPage?.NavigateTo(attachment);
+            }
+            return;
+        }
+
+        (CurrentPageContent as IEnterLeaveListener)?.OnEnter();
+    }
+
     private Control GetPageForType(PageType type) =>
         type switch
         {
@@ -947,12 +1043,13 @@ public partial class MainWindowViewModel : ViewModelBase
             PageType.ManagerHealth => _managerHealthPage ??= new ManagerHealthPage(),
             PageType.Help => HelpPage ??= new HelpPage(),
             PageType.ReleaseNotes => ReleaseNotesPage ??= new ReleaseNotesPage(),
+            PageType.More => _morePage ??= new MorePage { DataContext = Sidebar },
             PageType.Null => throw new InvalidOperationException("Page type is Null"),
             _ => throw new InvalidDataException($"Unknown page type {type}"),
         };
 
     /// <summary>
-    /// The navigation pages in sidebar order: Ctrl/Cmd+1, +2, … follow it (the More menu takes the
+    /// The navigation pages in sidebar order: Ctrl/Cmd+1, +2, … follow it (the More page takes the
     /// next number), and so does the previous/next page cycle.
     /// </summary>
     internal static PageType[] GetShortcutPages(IEnumerable<PageType> navigationPages)
@@ -964,11 +1061,16 @@ public partial class MainWindowViewModel : ViewModelBase
 
     internal static PageType GetPreviousPage(PageType type, PageType[] pages) => Step(type, pages, -1);
 
-    // Pages outside the sidebar order (logs, help, …) step to Discover.
+    // Pages outside the sidebar order (logs, help, the More page, …) step to Discover while it is in the
+    // sidebar, else to the first or last sidebar page.
     private static PageType Step(PageType type, PageType[] pages, int direction)
     {
         int index = Array.IndexOf(pages, type);
-        return index < 0 ? PageType.Discover : pages[(index + direction + pages.Length) % pages.Length];
+        if (index >= 0)
+            return pages[(index + direction + pages.Length) % pages.Length];
+        if (pages.Contains(PageType.Discover))
+            return PageType.Discover;
+        return direction > 0 ? pages[0] : pages[^1];
     }
 
     public void NavigateTo(PageType newPage_t, bool toHistory = true) =>
@@ -1030,6 +1132,15 @@ public partial class MainWindowViewModel : ViewModelBase
             return true;
         }
 
+        return await _navigationCoalescer.RunAsync(
+            newPage_t,
+            toHistory,
+            token => NavigateGuardedAsync(newPage_t, toHistory, token),
+            cancellationToken);
+    }
+
+    private async Task<bool> NavigateGuardedAsync(PageType newPage_t, bool toHistory, CancellationToken cancellationToken)
+    {
         await _navigationSemaphore.WaitAsync(cancellationToken);
         try
         {
@@ -1050,7 +1161,12 @@ public partial class MainWindowViewModel : ViewModelBase
 
             if (oldPage is ISearchBoxPage oldSPage)
                 oldSPage.QueryBackup = GlobalSearchText;
-            (oldPage as IEnterLeaveListener)?.OnLeave();
+            // A page suspended while the window was off screen has already left; navigating
+            // (e.g. from a tray or toast action) ends the suspension instead of leaving it twice.
+            if (_suspendedForBackground)
+                _suspendedForBackground = false;
+            else
+                (oldPage as IEnterLeaveListener)?.OnLeave();
 
             CurrentPageContent = newPage;
             _oldPage = _currentPage;
@@ -1099,30 +1215,8 @@ public partial class MainWindowViewModel : ViewModelBase
         }
     }
 
-    private static string GetPageAnnouncement(PageType pageType) => pageType switch
-    {
-        PageType.Discover => CoreTools.Translate("Discover Packages"),
-        PageType.Updates => CoreTools.Translate("Software Updates"),
-        PageType.Installed => CoreTools.Translate("Installed Packages"),
-        PageType.Bundles => CoreTools.Translate("Package Bundles"),
-        PageType.Catalog => CoreTools.Translate("Software Catalog"),
-        PageType.CatalogEditor => CoreTools.Translate("Catalog Editor"),
-        PageType.GitRepositories => CoreTools.Translate("Git Repositories"),
-        PageType.AgentSkills => CoreTools.Translate("Agent Skills"),
-        PageType.Drivers => CoreTools.Translate("Drivers"),
-#if UNIGETUI_XCODE_EXTENSION
-        PageType.Xcode => CoreTools.Translate("Xcode"),
-#endif
-        PageType.Settings => CoreTools.Translate("Settings"),
-        PageType.Managers => CoreTools.Translate("Package Managers"),
-        PageType.OwnLog => CoreTools.Translate("UniGetUI Log"),
-        PageType.ManagerLog => CoreTools.Translate("Package Manager logs"),
-        PageType.OperationHistory => CoreTools.Translate("Operation history"),
-        PageType.ManagerHealth => CoreTools.Translate("Manager health"),
-        PageType.Help => CoreTools.Translate("Help"),
-        PageType.ReleaseNotes => CoreTools.Translate("Release notes"),
-        _ => CoreTools.Translate("UniGetUI"),
-    };
+    private static string GetPageAnnouncement(PageType pageType)
+        => PageTitles.For(pageType) ?? CoreTools.Translate("UniGetUI");
 
     /// <summary>Opens the Catalog Editor on a new catalog file, for the Software Catalog's New catalog actions.</summary>
     public async Task StartNewCatalogAsync()
@@ -1211,7 +1305,13 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         if (!await NavigateToAsync(PageType.Help))
             return;
-        HelpPage?.NavigateTo(uriAttachment);
+
+        // Help is already the current page but was released while the window is hidden: there
+        // is no page to navigate yet, so keep the address for when it is rebuilt.
+        if (HelpPage is null)
+            _pendingHelpAttachment = uriAttachment;
+        else
+            HelpPage.NavigateTo(uriAttachment);
     }
 
     public async Task LoadCloudBundleAsync(string content)
